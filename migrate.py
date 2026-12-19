@@ -742,6 +742,38 @@ def load_claude_settings(claude_dir: Path) -> dict:
     return {**base, **local}
 
 
+def claude_effective_effort(ctx: Ctx, settings: dict) -> str | None:
+    """Resolve saved effort for an explicit model across base/local files.
+
+    Alias resolution depends on Claude's provider and model catalog. Only
+    match explicit IDs here; report unresolved aliases for manual review.
+    """
+    model = settings.get("model")
+    canonical = (re.sub(r"-\d{8}$", "", model.removesuffix("[1m]"))
+                 if isinstance(model, str) else None)
+    effort = settings.get("effortLevel")
+    for filename in ("settings.json", "settings.local.json"):
+        layer = load_json(ctx.src_root / filename)
+        if isinstance(layer.get("effortLevel"), str):
+            effort = layer["effortLevel"]
+        entries = layer.get("modelSettings")
+        if not isinstance(entries, dict):
+            continue
+        for key, value in entries.items():
+            matched = key == canonical and isinstance(value, dict)
+            if matched and isinstance(value.get("effortLevel"), str):
+                effort = value["effortLevel"]
+                ctx.report.notes.append(
+                    f"{filename}:modelSettings[{key}].effortLevel={effort} "
+                    "overrides the default for the startup model")
+            remaining = set(value) - {"effortLevel"} if matched else {"entry"}
+            if remaining:
+                ctx.report.skipped_unmappable.append(
+                    f"{filename}:modelSettings[{key}] "
+                    "(other models, effort caps and compaction settings need manual review)")
+    return effort if isinstance(effort, str) else None
+
+
 # ============================================================================
 # Tier A — clean translations (always applied)
 # ============================================================================
@@ -1251,12 +1283,13 @@ def tier_a_settings_claude_to_codex(ctx: Ctx) -> None:
             f"settings.json:env ({len(settings['env'])} vars) → "
             "[shell_environment_policy] set")
 
-    if "effortLevel" in settings:
-        mapped = EFFORT_C2X.get(settings["effortLevel"])
+    effort = claude_effective_effort(ctx, settings)
+    if effort:
+        mapped = EFFORT_C2X.get(effort)
         if mapped:
             existing["model_reasoning_effort"] = mapped
             ctx.report.migrated_clean.append(
-                f"effortLevel={settings['effortLevel']} → "
+                f"effortLevel={effort} → "
                 f"model_reasoning_effort={mapped}")
 
     # Fast mode is the same knob on both sides — pricier, lower-latency
@@ -1269,7 +1302,7 @@ def tier_a_settings_claude_to_codex(ctx: Ctx) -> None:
         ctx.report.migrated_clean.append(
             'fastMode=true → service_tier="fast" + [features] fast_mode')
 
-    report_unhandled_keys(ctx, settings, CLAUDE_SETTINGS_HANDLED,
+    report_unhandled_keys(ctx, settings, CLAUDE_SETTINGS_HANDLED | {"modelSettings"},
                           "settings.json", "no Codex equivalent")
 
     if existing:
@@ -1328,9 +1361,9 @@ def tier_a_settings_codex_to_claude(ctx: Ctx) -> None:
                 "equivalent)")
 
     tier = cfg.get("service_tier")
-    if tier == "fast":
+    if tier in ("fast", "priority"):
         existing["fastMode"] = True
-        ctx.report.migrated_clean.append('service_tier="fast" → fastMode=true')
+        ctx.report.migrated_clean.append(f'service_tier="{tier}" → fastMode=true')
     elif isinstance(tier, str):
         ctx.report.skipped_unmappable.append(
             f"config.toml:service_tier={tier!r} (Claude Code only has fast "
@@ -1682,7 +1715,7 @@ OPENCODE_PROVIDER_FOR_TOOL = {"claude": "anthropic", "codex": "openai"}
 
 # opencode.json keys a migration consumes; everything else is reported.
 OPENCODE_CONFIG_HANDLED = frozenset((
-    "$schema", "model", "mcp", "permission", "instructions", "small_model",
+    "$schema", "model", "mcp", "permission", "permissions", "instructions", "small_model",
 ))
 
 
@@ -1859,28 +1892,121 @@ def _mcp_native_to_opencode(name: str, spec: dict, report: Report) -> dict | Non
     return None
 
 
-def opencode_read_mcp(root: Path) -> dict:
-    """Read opencode MCP servers as Claude-shaped specs."""
+def opencode_read_mcp(root: Path, report: Report | None = None) -> dict:
+    """Read V1 and native V2 servers; native entries win name conflicts."""
     out: dict = {}
-    for name, spec in (load_opencode_config(root).get("mcp") or {}).items():
+    mcp = load_opencode_config(root).get("mcp") or {}
+    if not isinstance(mcp, dict):
+        return out
+    if report and "timeout" in mcp:
+        report.skipped_unmappable.append(
+            "opencode.json:mcp.timeout (catalog/execution timeouts need manual review)")
+    native_servers = mcp.get("servers")
+    entries = {k: v for k, v in mcp.items()
+               if k not in ("servers", "timeout")}
+    if isinstance(native_servers, dict):
+        entries.update(native_servers)
+    for name, spec in entries.items():
         if isinstance(spec, dict):
+            if spec.get("disabled") is True or (
+                    "disabled" not in spec and spec.get("enabled") is False):
+                if report:
+                    report.skipped_unmappable.append(
+                        f"MCP server '{name}' is disabled — not activated at destination")
+                continue
             native = _mcp_opencode_to_native(spec)
             if native:
                 out[name] = native
+                if report:
+                    extra = sorted(set(spec) - {
+                        "type", "command", "environment", "url", "headers",
+                        "enabled", "disabled"})
+                    if extra:
+                        report.skipped_unmappable.append(
+                            f"MCP server '{name}': {', '.join(extra)} "
+                            "(no portable equivalent)")
     return out
 
 
 def opencode_write_mcp(ctx: Ctx, servers: dict) -> None:
     """Write Claude-shaped MCP specs into opencode.json:mcp."""
+    cfg = load_opencode_config(ctx.dst_root) if ctx.merge else {}
+    mcp = cfg.get("mcp")
+    v2 = isinstance(mcp, dict) and isinstance(mcp.get("servers"), dict)
     entries: dict = {}
     for name, spec in servers.items():
         t = _mcp_native_to_opencode(name, spec, ctx.report)
         if t is not None:
             entries[name] = t
             ctx.report.migrated_clean.append(
-                f"MCP server '{name}' → opencode.json:mcp.{name}")
+                f"MCP server '{name}' → opencode.json:mcp."
+                f"{'servers.' if v2 else ''}{name}")
     if entries:
+        if v2:
+            entries = {"servers": {**mcp["servers"], **entries}}
         opencode_update_config(ctx, {"mcp": entries})
+
+
+def opencode_permission_map(cfg: dict, report: Report | None = None) -> dict:
+    """Normalize V2 ordered rules to the existing lossy V1 intermediate.
+
+    Native permissions replace the legacy value. Keep the final occurrence
+    of a pattern in its original relative order; cross-pattern precedence
+    still differs from Claude/Codex and requires Tier B confirmation.
+    """
+    rules = cfg.get("permissions")
+    if not isinstance(rules, list):
+        legacy = cfg.get("permission") or {}
+        if isinstance(legacy, str):
+            return {"bash": legacy, "edit": legacy}
+        return legacy if isinstance(legacy, dict) else {}
+    out: dict = {}
+    for rule in rules:
+        if (not isinstance(rule, dict)
+                or not all(isinstance(rule.get(k), str)
+                           for k in ("action", "resource", "effect"))
+                or rule["effect"] not in ("allow", "ask", "deny")):
+            if report:
+                report.skipped_unmappable.append(
+                    "opencode.json:permissions has an invalid rule — skipped")
+            continue
+        action = {"shell": "bash", "subagent": "task"}.get(
+            rule["action"], rule["action"])
+        if "*" in action or "?" in action:
+            if report:
+                report.skipped_unmappable.append(
+                    f"permissions action {action!r} uses wildcards — recreate by hand")
+            continue
+        patterns = out.setdefault(action, {})
+        patterns.pop(rule["resource"], None)
+        patterns[rule["resource"]] = rule["effect"]
+    for action, patterns in list(out.items()):
+        if action != "bash" and list(patterns) == ["*"]:
+            out[action] = patterns["*"]
+    if report and rules:
+        report.notes.append(
+            "OpenCode V2 permissions use last-match-wins order; destination "
+            "permission precedence differs — review translated rules")
+    return out
+
+
+def opencode_write_permissions(ctx: Ctx, permission: dict) -> None:
+    """Retain native V2 permission arrays when merging into a V2 config."""
+    cfg = load_opencode_config(ctx.dst_root) if ctx.merge else {}
+    if isinstance(cfg.get("permissions"), list):
+        rules = list(cfg["permissions"])
+        for tool, patterns in permission.items():
+            action = {"bash": "shell", "task": "subagent"}.get(tool, tool)
+            if isinstance(patterns, str):
+                patterns = {"*": patterns}
+            for resource, effect in patterns.items():
+                rule = {"action": action, "resource": resource, "effect": effect}
+                # Reappend matching rules so migrated settings take precedence.
+                rules = [r for r in rules if r != rule]
+                rules.append(rule)
+        opencode_update_config(ctx, {"permissions": rules})
+    else:
+        opencode_update_config(ctx, {"permission": permission})
 
 
 def opencode_read_commands(root: Path) -> list[tuple[Path, dict, str]]:
@@ -1967,7 +2093,7 @@ def _opencode_perms_to_claude(permission: dict, report: Report) -> dict:
                     add(action, "Bash(*)")
                     continue
                 base = pattern.rstrip("*").strip()
-                if "*" in base:
+                if "*" in base or "?" in base:
                     report.notes.append(
                         f"permission.bash: pattern {pattern!r} has "
                         "mid-pattern wildcards — not translated")
@@ -2333,7 +2459,7 @@ def run_claude_to_pi(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
         updates["defaultModel"] = settings["model"]
         ctx.report.migrated_clean.append(
             "settings.json:model → defaultProvider/defaultModel")
-    effort = settings.get("effortLevel")
+    effort = claude_effective_effort(ctx, settings)
     if isinstance(effort, str):
         mapped = EFFORT_C2X.get(effort)  # normalizes legacy max → xhigh
         if mapped:
@@ -2355,7 +2481,7 @@ def run_claude_to_pi(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
     )
     report_unhandled_keys(
         ctx, settings,
-        ("$schema", "model", "effortLevel", "mcpServers", "hooks", "permissions"),
+        ("$schema", "model", "effortLevel", "modelSettings", "mcpServers", "hooks", "permissions"),
         "settings.json", "no pi equivalent")
 
     _run_lossy(ctx, lossy_decisions, "claude->pi")
@@ -2604,13 +2730,13 @@ def run_opencode_to_pi(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
         pi_update_settings(ctx, updates)
         ctx.report.migrated_clean.append(
             "opencode.json:model → defaultProvider/defaultModel")
-    mcp = opencode_read_mcp(ctx.src_root)
+    mcp = opencode_read_mcp(ctx.src_root, ctx.report)
     if mcp:
         pi_write_mcp(ctx, mcp)
     _pi_feature_gap_notes(
         ctx,
         agents=any(_opencode_subdirs(ctx.src_root, "agents")),
-        permissions=bool(cfg.get("permission")),
+        permissions=bool(opencode_permission_map(cfg)),
     )
     _opencode_report_unmappables(ctx, cfg)
 
@@ -2669,16 +2795,17 @@ AGENTTY_LEVELS = ("low", "medium", "high", "xhigh", "max")
 AGENTTY_AGENT_TO_PROVIDER = {"claude": "anthropic", "codex": "openai",
                              "gemini": "google", "antigravity": "google"}
 AGENTTY_PROVIDER_TO_AGENT = {"anthropic": "claude", "openai": "codex",
-                             "google": "gemini"}
-# Model catalog as of agentty 0.17.0. An unknown id is still written (the
+                             "google": "antigravity"}
+# Model catalog as of agentty 0.25.0. An unknown id is still written (the
 # row doesn't care) but agentty falls back to its default, so it's flagged.
 AGENTTY_MODELS = {
-    "claude": ("claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5",
-               "claude-haiku-4-5-20251001"),
+    "claude": ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5",
+               "claude-haiku-5-5"),
     "codex": ("gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna", "gpt-5.6-terra",
               "gpt-5.3-codex-spark"),
-    "gemini": ("gemini-3.1-pro-preview", "gemini-3.8-flash",
-               "gemini-3.5-flash-lite"),
+    "gemini": ("gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen",
+               "gemini-pro-orchestrator-g1-pro", "gemini-3.8-flash",
+               "gpt-oss-120b"),
 }
 AGENTTY_MODELS["antigravity"] = AGENTTY_MODELS["gemini"]
 AGENTTY_SMART_KEYS = {
@@ -2890,7 +3017,7 @@ def _agentty_agent_for_model(model: str) -> str | None:
     if m.startswith(("gpt", "o1", "o3", "o4", "codex")):
         return "codex"
     if m.startswith("gemini"):
-        return "gemini"
+        return "antigravity"
     return None
 
 
@@ -2901,7 +3028,7 @@ def _agentty_store(ctx: Ctx, agent: str | None, model: str | None,
     land in the report only once the rows are actually written/planned."""
     if model and agent and model not in AGENTTY_MODELS.get(agent, ()):
         ctx.report.notes.append(
-            f"model {model!r} is not in agentty 0.17's {agent} catalog "
+            f"model {model!r} is not in agentty 0.25's {agent} catalog "
             f"({', '.join(AGENTTY_MODELS[agent])}) — agentty will fall back "
             "to its default until you pick one in Settings")
     if agentty_write_defaults(
@@ -3130,7 +3257,7 @@ def run_claude_to_agentty(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
             "AGENTS.md copy serves its Codex/Antigravity backends (agentty "
             "suggests symlinking CLAUDE.md and GEMINI.md to one AGENTS.md)")
     model = settings.get("model") if isinstance(settings.get("model"), str) else None
-    effort = settings.get("effortLevel")
+    effort = claude_effective_effort(ctx, settings)
     level = EFFORT_C2X.get(effort) if isinstance(effort, str) else None
     speed = "fast" if settings.get("fastMode") is True else None
     labels: list[str] = []
@@ -3166,14 +3293,14 @@ def run_codex_to_agentty(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
         ctx.report.notes.append(
             "Codex effort 'ultra' has no agentty tier — mapped to its "
             "highest level 'max'")
-    speed = "fast" if cfg.get("service_tier") == "fast" else None
+    speed = "fast" if cfg.get("service_tier") in ("fast", "priority") else None
     labels: list[str] = []
     if model:
         labels.append("config.toml:model → DefaultSmartAgent=codex + DefaultSmartModel")
     if level:
         labels.append(f"model_reasoning_effort={effort} → DefaultSmartReasoningLevel={level}")
     if speed:
-        labels.append('service_tier="fast" → DefaultSmartSpeedMode=fast')
+        labels.append(f'service_tier="{cfg["service_tier"]}" → DefaultSmartSpeedMode=fast')
     if labels:
         _agentty_store(ctx, "codex" if model else None, model, level, speed, labels)
     present = _present_dirs(ctx.src_root, (
@@ -3256,7 +3383,7 @@ def run_opencode_to_agentty(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
         ("agents", "subagents")))
     if cfg.get("mcp"):
         present.append("MCP servers")
-    if cfg.get("permission"):
+    if opencode_permission_map(cfg):
         present.append("permissions")
     _agentty_feature_notes(ctx, present, None)
     _opencode_report_unmappables(ctx, cfg)
@@ -3328,20 +3455,28 @@ def _spec_notes_section(spec: AgentSpec) -> str:
             + ", ".join(f"`{d}`" for d in sorted(set(spec.dropped))) + ".\n")
 
 
-def _agents_read_opencode(root: Path) -> list[AgentSpec]:
+def _agents_read_opencode(root: Path, report: Report | None = None) -> list[AgentSpec]:
     specs: list[AgentSpec] = []
     carried = {"description", "mode", "model", "name"}
     for d in _opencode_subdirs(root, "agents"):
         for f in sorted(d.rglob("*.md")):
             body, fm = strip_frontmatter(f.read_text(encoding="utf-8"))
             fm = fm or {}
+            disabled = fm.get("disabled", fm.get("disable", "false"))
+            if _fm_bool(disabled):
+                if report:
+                    report.skipped_unmappable.append(
+                        f"opencode agent {f.stem} is disabled — not activated at destination")
+                continue
             model_id, provider = (None, None)
             if fm.get("model"):
-                model_id, provider = model_from_opencode(fm["model"])
+                model_id, provider = model_from_opencode(fm["model"].split("#", 1)[0])
             # Our frontmatter parser is flat; a nested `permission:` block
             # surfaces as stray keys — report them as dropped rather than
             # mis-translating.
             dropped = sorted(k for k in fm if k not in carried)
+            if "#" in (fm.get("model") or ""):
+                dropped.append("model variant")
             specs.append(AgentSpec(
                 name=safe_agent_name(fm.get("name") or f.stem),
                 description=fm.get("description")
@@ -3620,6 +3755,8 @@ def _skills_copy_from_opencode(ctx: Ctx) -> None:
 def _opencode_report_unmappables(ctx: Ctx, cfg: dict) -> None:
     report_unhandled_keys(ctx, cfg, OPENCODE_CONFIG_HANDLED, "opencode.json",
                           "no equivalent — recreate by hand")
+    if "permissions" in cfg:
+        opencode_permission_map(cfg, ctx.report)
     if cfg.get("instructions"):
         ctx.report.notes.append(
             "opencode.json:instructions references extra instruction files "
@@ -3650,7 +3787,7 @@ def run_claude_to_opencode(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
     mcp = claude_read_mcp(ctx)
     if mcp:
         opencode_write_mcp(ctx, mcp)
-    for key in ("effortLevel", "env", "statusLine", "outputStyle"):
+    for key in ("effortLevel", "modelSettings", "env", "statusLine", "outputStyle"):
         if settings.get(key):
             ctx.report.skipped_unmappable.append(
                 f"settings.json:{key} (no opencode equivalent)")
@@ -3666,7 +3803,7 @@ def run_opencode_to_claude(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
     tier_a_docs_codex_to_claude(ctx)  # AGENTS.md → CLAUDE.md (@import at project)
     tier_a_opencode_commands_to(ctx, "commands")
     _skills_copy_from_opencode(ctx)
-    _agents_write_claude(ctx, _agents_read_opencode(ctx.src_root))
+    _agents_write_claude(ctx, _agents_read_opencode(ctx.src_root, ctx.report))
 
     cfg = load_opencode_config(ctx.src_root)
     dst = ctx.dst_root / "settings.json"
@@ -3681,7 +3818,7 @@ def run_opencode_to_claude(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
                 f"model came from provider {provider!r} — verify Claude "
                 "Code can run it")
         write_text(ctx, dst, json.dumps(existing, indent=2) + "\n")
-    mcp = opencode_read_mcp(ctx.src_root)
+    mcp = opencode_read_mcp(ctx.src_root, ctx.report)
     if mcp:
         claude_write_mcp(ctx, mcp)
         for name in mcp:
@@ -3740,7 +3877,7 @@ def run_opencode_to_codex(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
             ctx.report.migrated_clean.append(f"AGENTS.md → {dst_doc.name}")
     tier_a_opencode_commands_to(ctx, "prompts")
     _skills_copy_from_opencode(ctx)
-    _agents_write_codex(ctx, _agents_read_opencode(ctx.src_root))
+    _agents_write_codex(ctx, _agents_read_opencode(ctx.src_root, ctx.report))
 
     cfg = load_opencode_config(ctx.src_root)
     if isinstance(cfg.get("model"), str):
@@ -3755,7 +3892,7 @@ def run_opencode_to_codex(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
             ctx.report.notes.append(
                 f"model came from provider {provider!r} — verify Codex can "
                 "run it")
-    mcp = opencode_read_mcp(ctx.src_root)
+    mcp = opencode_read_mcp(ctx.src_root, ctx.report)
     if mcp:
         dst = ctx.dst_root / "config.toml"
         existing = load_toml(dst) if (ctx.merge and dst.exists()) else {}
@@ -3829,10 +3966,10 @@ def run_opencode_to_cursor(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
     _skills_copy_from_opencode(ctx)
     for subdir in ("commands", "command"):
         tier_a_commands_to_cursor_skills(ctx, subdir, "commands")
-    _agents_write_cursor(ctx, _agents_read_opencode(ctx.src_root))
+    _agents_write_cursor(ctx, _agents_read_opencode(ctx.src_root, ctx.report))
 
     cfg = load_opencode_config(ctx.src_root)
-    mcp = opencode_read_mcp(ctx.src_root)
+    mcp = opencode_read_mcp(ctx.src_root, ctx.report)
     if mcp:
         out = {n: _normalize_mcp_for_cursor(s) for n, s in mcp.items()}
         cursor_write_mcp(out, ctx.dst_root, ctx)
@@ -3882,7 +4019,7 @@ def run_claude_to_cursor(ctx: Ctx, lossy_decisions: dict[str, bool]) -> None:
 
     # Tier A: default model (+ effort as a Cursor model parameter) → CLI
     # config. Effort only lives on a model there, so it needs one.
-    effort_level = settings.get("effortLevel")
+    effort_level = claude_effective_effort(ctx, settings)
     if isinstance(settings.get("model"), str):
         effort = None
         if isinstance(effort_level, str):
@@ -5086,25 +5223,25 @@ def _apply_claude_permissions_opencode(ctx: Ctx) -> None:
     mapped = _claude_perms_to_opencode(perms, ctx.report)
     if not mapped:
         return
-    opencode_update_config(ctx, {"permission": mapped})
+    opencode_write_permissions(ctx, mapped)
     ctx.report.migrated_lossy.append(
         "permissions → opencode.json:permission "
         "(prefix rules approximated as globs; matching semantics differ)")
 
 
 def _detect_opencode_permissions(ctx: Ctx) -> bool:
-    return bool(load_opencode_config(ctx.src_root).get("permission"))
+    return bool(opencode_permission_map(load_opencode_config(ctx.src_root)))
 
 
 def _preview_opencode_permissions(ctx: Ctx) -> str:
-    permission = load_opencode_config(ctx.src_root).get("permission") or {}
+    permission = opencode_permission_map(load_opencode_config(ctx.src_root))
     keys = (", ".join(sorted(permission))
             if isinstance(permission, dict) else str(permission))
     return f"permission ({keys}) → settings.json:permissions"
 
 
 def _apply_opencode_permissions(ctx: Ctx) -> None:
-    permission = load_opencode_config(ctx.src_root).get("permission")
+    permission = opencode_permission_map(load_opencode_config(ctx.src_root), ctx.report)
     if isinstance(permission, str):
         permission = {"bash": permission, "edit": permission}
     if not isinstance(permission, dict):
@@ -5148,25 +5285,26 @@ def _apply_codex_rules_opencode(ctx: Ctx) -> None:
             bash[f"{shlex.join(tokens)}*"] = action
     if not bash:
         return
-    opencode_update_config(ctx, {"permission": {"bash": bash}})
+    opencode_write_permissions(ctx, {"bash": bash})
     ctx.report.migrated_lossy.append(
         f"rules/*.rules → opencode.json:permission.bash "
         f"({len(bash)} pattern(s); prefix semantics approximated as globs)")
 
 
 def _detect_opencode_bash_rules(ctx: Ctx) -> bool:
-    permission = load_opencode_config(ctx.src_root).get("permission") or {}
+    permission = opencode_permission_map(load_opencode_config(ctx.src_root))
     return isinstance(permission, dict) and bool(permission.get("bash"))
 
 
 def _preview_opencode_bash_rules(ctx: Ctx) -> str:
-    bash = (load_opencode_config(ctx.src_root).get("permission") or {}).get("bash")
+    bash = opencode_permission_map(load_opencode_config(ctx.src_root)).get("bash")
     n = len(bash) if isinstance(bash, dict) else 1
     return f"{n} permission.bash pattern(s) → rules/default.rules"
 
 
 def _apply_opencode_bash_rules(ctx: Ctx) -> None:
-    bash = (load_opencode_config(ctx.src_root).get("permission") or {}).get("bash")
+    bash = opencode_permission_map(
+        load_opencode_config(ctx.src_root), ctx.report).get("bash")
     if isinstance(bash, str):
         bash = {"*": bash}
     if not isinstance(bash, dict):
@@ -5178,7 +5316,7 @@ def _apply_opencode_bash_rules(ctx: Ctx) -> None:
     for pattern, action in bash.items():
         decision = decision_map.get(str(action))
         base = str(pattern).rstrip("*").strip()
-        if decision is None or not base or "*" in base:
+        if decision is None or not base or "*" in base or "?" in base:
             ctx.report.notes.append(
                 f"permission.bash: pattern {pattern!r} not expressible as a "
                 "Codex prefix rule")

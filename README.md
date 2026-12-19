@@ -14,14 +14,30 @@ Requires Python 3.9+. No third-party dependencies. On 3.11+ it uses the
 stdlib `tomllib`; on 3.9/3.10 it falls back to a small bundled TOML reader
 covering the subset Codex's `config.toml` uses.
 
-**Tested against:** Claude Code `2.1.296`, Codex CLI `0.137.0` (schemas
-cross-checked with the 0.162.1 source and docs), Cursor CLI `2026.10.01`
-(docs plus the shipped config schema), opencode 1.18.35 docs, pi 1.1.0
-docs, and agentty 0.17.0 source, all as of 2026-10-10. The script reads
-documented config schemas, so minor version bumps should keep working; any
-key the migrator doesn't consume — including one a future release adds —
-is listed as "not translated" in the report rather than dropped or
-corrupted.
+**Compatibility review: 2026-12-19.** Upstream release notes, schemas and
+configuration docs were checked against the following versions. Validation
+uses synthetic migration fixtures; it does not launch every upstream app.
+
+| Tool | Reviewed release / configuration reference |
+|---|---|
+| Claude Code | [2.1.353](https://github.com/anthropics/claude-code/releases/tag/v2.1.353), [settings reference](https://code.claude.com/docs/en/settings-reference) |
+| Codex CLI | [0.179.0](https://github.com/openai/codex/releases/tag/rust-v0.179.0), [tagged config schema](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/config.schema.json) |
+| Cursor | [current changelog](https://cursor.com/changelog) and [Grok Build compatibility scanners](https://docs.grok.com/build/settings/reference); the `cursor` target retains `.cursor` files and the legacy CLI JSON format |
+| opencode | [2.6.4](https://opencode.ai/changelog), [V1/V2 configuration compatibility](https://opencode.ai/docs/migrate-v1/) |
+| pi | [1.10.0](https://github.com/earendil-works/pi/releases/tag/v1.10.0), [settings reference](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/settings.md) |
+| agentty | [0.25.0](https://github.com/agentty-xyz/agentty/releases/tag/v0.25.0), [model catalog](https://github.com/agentty-xyz/agentty/blob/v0.25.0/crates/ag-session/src/agent.rs) |
+
+This refresh reads OpenCode V2 MCP servers and ordered permission rules,
+keeps existing V2 structures when merging, carries Claude's saved effort
+for explicit model IDs, recognizes Codex's `priority` service tier, and
+updates agentty's Claude/Gemini catalog and Google backend name. Disabled
+OpenCode servers and agents are skipped with a report entry.
+
+Unknown settings are reported for manual review. Cursor's CLI has merged
+into Grok Build: its native `~/.grok/config.toml` and `.grok/config.toml`
+are outside the `cursor` target. Grok Build's compatibility scanners read
+`.cursor` rules, skills, agents, MCP and hooks by default; migrating the
+legacy CLI model JSON does **not** set Grok Build's native model default.
 
 > Codex CLI ships its own interactive `/import` command (0.145 imports
 > from both Claude Code and Cursor). This migrator remains useful for the
@@ -104,12 +120,20 @@ destination would have found the source dir anyway.
 | `settings.json:model`                  | `config.toml:model`                        |
 | `.mcp.json` / `~/.claude.json`: `mcpServers` (stdio + HTTP) | `config.toml:[mcp_servers.*]` |
 | `settings.json:env`                    | `config.toml:[shell_environment_policy] set` |
-| `settings.json:effortLevel`            | `config.toml:model_reasoning_effort`       |
+| `settings.json:effortLevel` / startup-model `modelSettings` effort | `config.toml:model_reasoning_effort`       |
 | `settings.json:fastMode`               | `config.toml:service_tier = "fast"` + `[features] fast_mode` |
 | `outputStyle` file contents *(c→x only)*  | fenced block inside `AGENTS.md`         |
 | `AGENTS.md` read natively, or imported by an existing `CLAUDE.md` *(project x→c)* | `AGENTS.md` |
 | fenced block inside `CLAUDE.md` *(x→c only)* | `config.toml:developer_instructions` (legacy `instructions` too) |
 | `agents/*.md` *(x→c: from `.codex/agents/*.toml`)* | `agents/*.toml`               |
+
+Claude's saved `modelSettings[canonical-id].effortLevel` overrides the
+same file's default; `settings.local.json` takes precedence over
+`settings.json`. Explicit model IDs, dated IDs and `[1m]` suffixes are
+matched. Model aliases and provider-specific IDs that cannot be resolved
+without Claude's catalog, effort caps and other per-model fields are
+reported for manual review. Only the startup model's saved effort maps to
+the destination default.
 
 **Cursor ↔ Claude / Codex**
 
@@ -147,8 +171,25 @@ with a small migrator metadata comment for Cursor-only fields such as
 
 opencode's config is read from `opencode.json`/`opencode.jsonc` (comments
 and trailing commas handled); the migrator always writes plain
-`opencode.json`. Singular legacy dirs (`agent/`, `command/`, `skill/`) are
-read; plural canonical dirs are written.
+`opencode.json`. Both V1 `mcp.<name>` and V2 `mcp.servers.<name>` are read,
+with native V2 entries winning name conflicts. Disabled servers are
+skipped; `cwd`, OAuth, and catalog/execution timeouts are reported for
+manual review. MCP writes retain an existing V2 `servers` map and its
+other servers and global options. New or overwritten configs use V1
+syntax, which OpenCode 2 continues to support.
+
+Tier B permissions read both V1 `permission` and V2 ordered `permissions`
+(`shell`/`subagent` actions). A native array takes precedence over the
+legacy map, including an empty array. Merging into a native array retains
+existing rules and appends translated rules; new configs use V1 syntax.
+Last-match-wins order differs from destination rule precedence, so review
+the translated rules. Wildcard action names, shell patterns containing
+`?` or internal `*`, and per-path edit maps need manual migration.
+
+Singular legacy dirs (`agent/`, `command/`, `skill/`) are read; plural
+canonical dirs are written. Disabled agent definitions are skipped.
+Agent model `#variant` suffixes are removed and reported, since variant
+names can refer to arbitrary provider settings.
 
 **pi ↔ everything**
 
@@ -173,18 +214,18 @@ Every pi pair is Tier A only: there are no pi Tier B options to confirm.
 
 **agentty ↔ everything**
 
-[agentty](https://agentty.xyz) is an orchestrator rather than an agent:
-it runs Codex, Claude Code, Gemini CLI and Antigravity CLI as *backends*
-inside per-session git worktrees, and every backend reads its own config
-(`~/.codex`, `~/.claude`, `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`). The only
-configuration agentty owns is the per-project model defaults it keeps in
+[agentty](https://agentty.xyz) orchestrates CLI backends and a native harness:
+it runs Codex, Claude Code and Antigravity CLI as *backends*
+inside per-session git worktrees, and those CLI backends read their own config
+(`~/.codex`, `~/.claude`, `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`). The
+migration surface is the per-project Smart-role model defaults it keeps in
 SQLite (`~/.agentty/db/agentty.db`, or under `$AGENTTY_ROOT`): for each of
 its Smart/Fast/Review roles a backend ("agent"), a model id, a reasoning
 level (`low`…`max`) and a speed (`normal`/`fast`).
 
 | agentty (`project_setting` rows)       | Maps to |
 |----------------------------------------|---------|
-| `DefaultSmartAgent` + `DefaultSmartModel` | `settings.json:model` / `config.toml:model` / `cli-config.json:model` / opencode's `provider/model` / pi's `defaultProvider` + `defaultModel`. The backend names the provider (`claude`→`anthropic`, `codex`→`openai`, `gemini`/`antigravity`→`google`); into agentty the backend comes from the source tool, the opencode/pi provider, or the model-id prefix for Cursor. A model outside agentty 0.17's catalog is written but flagged (agentty falls back to its default). |
+| `DefaultSmartAgent` + `DefaultSmartModel` | `settings.json:model` / `config.toml:model` / `cli-config.json:model` / opencode's `provider/model` / pi's `defaultProvider` + `defaultModel`. The backend names the provider (`claude`→`anthropic`, `codex`→`openai`, `gemini`/`antigravity`→`google`; new Google selections use `antigravity`); into agentty the backend comes from the source tool, the opencode/pi provider, or the model-id prefix for Cursor. A model outside agentty 0.25's CLI catalog is written but flagged (agentty falls back to its default). |
 | `DefaultSmartReasoningLevel`           | `effortLevel` (`max` collapses to `xhigh`) / `model_reasoning_effort` and pi's thinking level (1:1 — all five tiers exist; Codex `ultra` comes in as `max`, `minimal` as `low`, and `none`/`off` are reported) / Cursor's `effort` parameter (`xhigh`/`max` → `high`). opencode has no knob. |
 | `DefaultSmartSpeedMode`                | `fastMode: true` / `service_tier = "fast"` + `[features] fast_mode` — only when the backend matches the destination. Cursor, opencode and pi have no fast-mode setting. |
 | `<project>/AGENTS.md`                  | Read by the Codex and Antigravity backends; the Claude backend reads `CLAUDE.md`. At project scope `claude → agentty` writes `AGENTS.md` from `CLAUDE.md` (+ rules/outputStyle, like `claude → codex`), `agentty → claude` leaves `AGENTS.md` for Claude Code to read natively, and every other pair is a same-file note. |
@@ -215,7 +256,8 @@ Notes:
   `AGENTS.md`.
 - Fast mode is one knob on both sides: Claude Code's `fastMode: true`
   (`/fast`) and Codex's `service_tier = "fast"` + `[features] fast_mode`
-  (`/fast`) map to each other; other Codex service tiers are reported.
+  (`/fast`) map to each other. Codex `service_tier = "priority"` is also
+  recognized as fast mode on export; other service tiers are reported.
 - Cursor deprecated `.cursor/commands/` in favor of skills, so Claude
   slash commands and Codex prompts land in Cursor as skills with
   `disable-model-invocation: true` — still invocable from the `/` menu.
@@ -294,8 +336,8 @@ lets you accept or skip per-item (interactively, or via
 
 | Target | ID | Translation | Why lossy |
 |---|---|---|---|
-| Claude | `opencode_permissions` | `permission` → `settings.json:permissions` | opencode glob patterns become Claude prefix rules; mid-pattern wildcards and per-path `edit` maps can't be translated. |
-| Codex  | `opencode_rules`  | `permission.bash` → `rules/default.rules` | opencode bash glob patterns become Codex `prefix_rule()` entries; mid-pattern wildcards can't be expressed as prefixes. |
+| Claude | `opencode_permissions` | `permission` / V2 `permissions` → `settings.json:permissions` | opencode glob patterns become Claude prefix rules; mid-pattern wildcards and per-path `edit` maps can't be translated. |
+| Codex  | `opencode_rules`  | `permission.bash` / V2 `permissions` shell rules → `rules/default.rules` | opencode bash glob patterns become Codex `prefix_rule()` entries; mid-pattern wildcards can't be expressed as prefixes. |
 
 Everything else cursor→claude and cursor→codex is clean Tier A: rules, MCP
 servers, skills, subagents (to Claude), and the CLI default model (with its
@@ -310,7 +352,8 @@ Every top-level settings key a direction doesn't consume is listed in
 behind a release — so you know what to recreate by hand. The notable ones:
 
 - **Claude-only:** `statusLine`, `plugins/`, theme, `fallbackModel`,
-  `availableModels`/`deniedModels`, `autoMode`, `maxEffortLevel`/`modelSettings`,
+  `availableModels`/`deniedModels`, `autoMode`, `maxEffortLevel`,
+  unmatched `modelSettings` entries,
   `autoCompactWindow`, `timeFormat`/`timeZone`, `bashOutputMaxChars`,
   auto-memory settings, sandbox settings, the long tail of managed and
   TUI keys, slash-command `model`/`allowed-tools` frontmatter, subagent
@@ -352,7 +395,8 @@ behind a release — so you know what to recreate by hand. The notable ones:
   settings such as `steeringMode`, `compaction`, `codemode`,
   `thinkingBudgets`, `defaultTools`, `tuiMode`, and `modelThinkingLevels`
   entries for models other than the startup one.
-- **agentty-only:** the Fast and Review role defaults,
+- **agentty-only:** the native in-process harness (`DefaultHarnessModel`,
+  provider credentials and environment configuration), Fast and Review role defaults,
   `DefaultResponseStyle`, `LaunchConfiguration`,
   `IncludeCoauthoredByAgentty`, theme, orchestration parallelism and
   auto-approve, and `.agentty/review-rules.json` (per-path review

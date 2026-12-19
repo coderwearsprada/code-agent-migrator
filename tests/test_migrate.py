@@ -2444,7 +2444,7 @@ class AgenttyTests(FsTestBase):
         ctx = make_ctx(self.src, self.dst)
         m.run_opencode_to_agentty(ctx, lossy_decisions={})
         rows = agentty_rows(self.dst, "/p")
-        self.assertEqual(rows["DefaultSmartAgent"], "gemini")
+        self.assertEqual(rows["DefaultSmartAgent"], "antigravity")
         self.assertEqual(rows["DefaultSmartModel"], "gemini-3.8-flash")
         # opencode isn't an agentty backend: its MCP servers are reported.
         self.assertTrue(any("MCP servers" in s for s in ctx.report.skipped_unmappable))
@@ -2605,6 +2605,222 @@ class AgenttyTests(FsTestBase):
         self.assertEqual(proj["doc"], project / "AGENTS.md")
         self.assertIn(("agentty", "claude"), m.RUNNERS)
         self.assertIn(("claude", "agentty"), m.RUNNERS)
+
+
+class DecemberCompatibilityTests(FsTestBase):
+    """Regression fixtures for the December upstream schema review."""
+
+    def test_native_v2_mcp_and_legacy_entries_use_native_precedence(self):
+        (self.src / "opencode.json").write_text(json.dumps({"mcp": {
+            "same": {"type": "remote", "url": "https://old.example/mcp"},
+            "legacy": {"type": "local", "command": ["legacy-server"]},
+            "timeout": {"catalog": 30000},
+            "servers": {
+                "same": {"type": "remote", "url": "https://new.example/mcp"},
+                "local": {"type": "local", "command": ["server", "--flag"],
+                          "cwd": "./tools", "environment": {"MODE": "test"}},
+            }}}))
+        ctx = make_ctx(self.src, self.dst)
+        m.run_opencode_to_codex(ctx, {})
+        servers = m.load_toml(self.dst / "config.toml")["mcp_servers"]
+        self.assertEqual(set(servers), {"same", "legacy", "local"})
+        self.assertEqual(servers["same"]["url"], "https://new.example/mcp")
+        self.assertEqual(servers["local"]["args"], ["--flag"])
+        self.assertEqual(servers["local"]["env"], {"MODE": "test"})
+        self.assertTrue(any("cwd" in x for x in ctx.report.skipped_unmappable))
+        self.assertTrue(any("mcp.timeout" in x for x in ctx.report.skipped_unmappable))
+
+    def test_disabled_mcp_servers_are_not_activated(self):
+        for spec in ({"enabled": False}, {"disabled": True},
+                     {"enabled": True, "disabled": True}):
+            with self.subTest(spec=spec):
+                (self.src / "opencode.json").write_text(json.dumps({"mcp": {
+                    "servers": {"off": {"type": "local", "command": ["server"],
+                                          **spec}}}}))
+                rep = m.Report(direction="test")
+                self.assertEqual(m.opencode_read_mcp(self.src, rep), {})
+                self.assertTrue(any("disabled" in x for x in rep.skipped_unmappable))
+
+    def test_native_disabled_false_overrides_legacy_enabled_false(self):
+        (self.src / "opencode.json").write_text(json.dumps({"mcp": {"servers": {
+            "on": {"type": "local", "command": ["server"],
+                   "disabled": False, "enabled": False}}}}))
+        self.assertIn("on", m.opencode_read_mcp(self.src))
+
+    def test_merging_mcp_retains_native_servers_and_global_options(self):
+        (self.dst / "opencode.json").write_text(json.dumps({"mcp": {
+            "timeout": {"execution": 60000}, "servers": {
+                "keep": {"type": "remote", "url": "https://keep.example/mcp"}}}}))
+        ctx = make_ctx(self.src, self.dst)
+        m.opencode_write_mcp(ctx, {"new": {"command": "server"}})
+        cfg = m.load_opencode_config(self.dst)
+        self.assertEqual(set(cfg["mcp"]["servers"]), {"keep", "new"})
+        self.assertEqual(cfg["mcp"]["timeout"], {"execution": 60000})
+        self.assertNotIn("new", cfg["mcp"])
+
+    def test_native_config_plan_backup_apply_restore(self):
+        path = self.dst / "opencode.json"
+        original = json.dumps({"permissions": [], "mcp": {"servers": {
+            "keep": {"type": "local", "command": ["keep-server"]}}}})
+        path.write_text(original)
+        (self.src / "settings.json").write_text(json.dumps({
+            "permissions": {"deny": ["Bash(git push:*)"]}}))
+        ctx = make_ctx(self.src, self.dst, plan_mode=True)
+        m.opencode_write_mcp(ctx, {"new": {"command": "new-server"}})
+        m._apply_claude_permissions_opencode(ctx)
+        self.assertEqual(ctx.planned_writes, {path})
+        self.assertEqual(path.read_text(), original)
+        backup = m.perform_backup(ctx)
+        ctx.plan_mode = False
+        m.opencode_write_mcp(ctx, {"new": {"command": "new-server"}})
+        m._apply_claude_permissions_opencode(ctx)
+        cfg = m.load_opencode_config(self.dst)
+        self.assertEqual(set(cfg["mcp"]["servers"]), {"keep", "new"})
+        self.assertEqual(cfg["permissions"][0]["effect"], "deny")
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(m.restore_from_backup(backup, interactive=False,
+                                                  dry_run=False), 0)
+        self.assertEqual(path.read_text(), original)
+
+    def test_native_permissions_replace_legacy_and_last_duplicate_wins(self):
+        cfg = {"permission": {"bash": "allow"}, "permissions": [
+            {"action": "shell", "resource": "git *", "effect": "deny"},
+            {"action": "shell", "resource": "git status *", "effect": "allow"},
+            {"action": "shell", "resource": "git *", "effect": "ask"},
+        ]}
+        rules = m.opencode_permission_map(cfg)["bash"]
+        self.assertEqual(list(rules), ["git status *", "git *"])
+        self.assertEqual(rules["git *"], "ask")
+        self.assertEqual(m.opencode_permission_map({**cfg, "permissions": []}), {})
+
+    def test_native_permissions_reach_claude_and_codex(self):
+        (self.src / "opencode.json").write_text(json.dumps({"permissions": [
+            {"action": "shell", "resource": "git status *", "effect": "allow"},
+            {"action": "shell", "resource": "git push *", "effect": "deny"},
+            {"action": "edit", "resource": "*", "effect": "deny"},
+        ]}))
+        ctx = make_ctx(self.src, self.dst)
+        self.assertTrue(m._detect_opencode_permissions(ctx))
+        self.assertTrue(m._detect_opencode_bash_rules(ctx))
+        m.run_opencode_to_claude(ctx, {"opencode_permissions": True})
+        perms = m.load_json(self.dst / "settings.json")["permissions"]
+        self.assertIn("Bash(git status:*)", perms["allow"])
+        self.assertIn("Bash(git push:*)", perms["deny"])
+        self.assertIn("Write(*)", perms["deny"])
+        m.run_opencode_to_codex(ctx, {"opencode_rules": True})
+        rules = (self.dst / "rules" / "default.rules").read_text()
+        self.assertIn('decision="forbidden"', rules)
+        self.assertTrue(any("last-match-wins" in x for x in ctx.report.notes))
+
+    def test_untranslatable_native_rules_are_reported(self):
+        rep = m.Report(direction="test")
+        cfg = {"permissions": [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "shell", "resource": "*", "effect": "invalid"},
+            None,
+        ]}
+        self.assertEqual(m.opencode_permission_map(cfg, rep), {})
+        self.assertEqual(len(rep.skipped_unmappable), 3)
+
+    def test_question_mark_shell_wildcards_are_not_broadened(self):
+        (self.src / "opencode.json").write_text(json.dumps({"permissions": [
+            {"action": "shell", "resource": "git ?ush *", "effect": "allow"}]}))
+        ctx = make_ctx(self.src, self.dst)
+        m._apply_opencode_permissions(ctx)
+        m._apply_opencode_bash_rules(ctx)
+        self.assertFalse((self.dst / "settings.json").exists())
+        self.assertFalse((self.dst / "rules" / "default.rules").exists())
+
+    def test_native_permission_merge_preserves_array_and_is_repeatable(self):
+        keep = {"action": "read", "resource": "secret/*", "effect": "deny"}
+        (self.dst / "opencode.json").write_text(json.dumps({"permissions": [keep]}))
+        (self.src / "settings.json").write_text(json.dumps({"permissions": {
+            "allow": ["Bash(git status:*)"]}}))
+        ctx = make_ctx(self.src, self.dst)
+        m._apply_claude_permissions_opencode(ctx)
+        m._apply_claude_permissions_opencode(ctx)
+        cfg = m.load_opencode_config(self.dst)
+        self.assertNotIn("permission", cfg)
+        self.assertEqual(cfg["permissions"], [keep, {
+            "action": "shell", "resource": "git status*", "effect": "allow"}])
+
+    def test_codex_rules_merge_into_native_permissions(self):
+        (self.dst / "opencode.json").write_text('{"permissions": []}')
+        (self.src / "rules").mkdir()
+        (self.src / "rules" / "default.rules").write_text(
+            'prefix_rule(pattern=["git", "push"], decision="forbidden")')
+        m._apply_codex_rules_opencode(make_ctx(self.src, self.dst))
+        self.assertEqual(m.load_opencode_config(self.dst)["permissions"], [
+            {"action": "shell", "resource": "git push*", "effect": "deny"}])
+
+    def test_priority_tier_reaches_claude_and_agentty(self):
+        (self.src / "config.toml").write_text(
+            'model = "gpt-6.1-sol"\nservice_tier = "priority"\n')
+        ctx = make_ctx(self.src, self.dst)
+        m.run_codex_to_claude(ctx, {})
+        self.assertTrue(m.load_json(self.dst / "settings.json")["fastMode"])
+        make_agentty_db(self.dst, {"/p": {}}, active="/p")
+        m.run_codex_to_agentty(ctx, {})
+        self.assertEqual(agentty_rows(self.dst, "/p")["DefaultSmartSpeedMode"], "fast")
+
+    def test_claude_saved_model_effort_reaches_all_supported_targets(self):
+        (self.src / "settings.json").write_text(json.dumps({
+            "model": "claude-opus-5-5-20261101[1m]", "effortLevel": "low",
+            "modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}}}))
+        ctx = make_ctx(self.src, self.dst)
+        m.run_claude_to_codex(ctx, {})
+        self.assertEqual(m.load_toml(self.dst / "config.toml")["model_reasoning_effort"], "high")
+        m.run_claude_to_pi(ctx, {})
+        self.assertEqual(m.load_json(self.dst / "settings.json")["defaultThinkingLevel"], "high")
+        m.run_claude_to_cursor(ctx, {})
+        self.assertEqual(m.cursor_cli_config_read_effort(self.dst), "high")
+        make_agentty_db(self.dst, {"/p": {}}, active="/p")
+        m.run_claude_to_agentty(ctx, {})
+        self.assertEqual(agentty_rows(self.dst, "/p")["DefaultSmartReasoningLevel"], "high")
+
+    def test_claude_local_default_overrides_base_saved_model_effort(self):
+        (self.src / "settings.json").write_text(json.dumps({
+            "model": "claude-opus-5-5", "modelSettings": {
+                "claude-opus-5-5": {"effortLevel": "high"}}}))
+        (self.src / "settings.local.json").write_text('{"effortLevel": "low"}')
+        ctx = make_ctx(self.src, self.dst)
+        m.run_claude_to_codex(ctx, {})
+        self.assertEqual(m.load_toml(self.dst / "config.toml")["model_reasoning_effort"], "low")
+
+    def test_claude_unresolved_model_entries_are_reported(self):
+        cfg = {"model": "opus", "effortLevel": "medium", "modelSettings": {
+            "claude-opus-5-5": {"effortLevel": "high", "autoCompactWindow": 200000}}}
+        (self.src / "settings.json").write_text(json.dumps(cfg))
+        ctx = make_ctx(self.src, self.dst)
+        self.assertEqual(m.claude_effective_effort(ctx, cfg), "medium")
+        self.assertTrue(any("modelSettings" in x for x in ctx.report.skipped_unmappable))
+
+    def test_disabled_opencode_agents_are_not_activated(self):
+        (self.src / "agents").mkdir()
+        for key in ("disable", "disabled"):
+            (self.src / "agents" / (key + ".md")).write_text(
+                "---\n" + key + ": true\n---\nDisabled agent\n")
+        rep = m.Report(direction="test")
+        self.assertEqual(m._agents_read_opencode(self.src, rep), [])
+        self.assertEqual(len(rep.skipped_unmappable), 2)
+
+    def test_agent_model_variant_is_reported_without_corrupting_model_id(self):
+        (self.src / "agents").mkdir()
+        (self.src / "agents" / "review.md").write_text(
+            "---\nmodel: anthropic/claude-sonnet-5-5#review\n---\nReview\n")
+        spec, = m._agents_read_opencode(self.src)
+        self.assertEqual(spec.model, "claude-sonnet-5-5")
+        self.assertIn("model variant", spec.dropped)
+
+    def test_latest_agentty_claude_catalog_and_google_backend(self):
+        self.assertEqual(m._agentty_agent_for_model("gemini-4-neon"), "antigravity")
+        make_agentty_db(self.dst, {"/p": {}}, active="/p")
+        for model in ("claude-fable-5-2", "claude-haiku-5-5"):
+            (self.src / "settings.json").write_text(json.dumps({"model": model}))
+            ctx = make_ctx(self.src, self.dst)
+            m.run_claude_to_agentty(ctx, {})
+            self.assertFalse(any("catalog" in x for x in ctx.report.notes))
+            self.assertEqual(agentty_rows(self.dst, "/p")["DefaultSmartModel"], model)
 
 
 if __name__ == "__main__":
